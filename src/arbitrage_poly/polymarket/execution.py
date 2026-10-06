@@ -16,7 +16,13 @@ from typing import Any, Literal
 
 try:
     from py_clob_client_v2.client import ClobClient
-    from py_clob_client_v2.clob_types import ApiCreds, MarketOrderArgsV2, OrderArgsV2, OrderType
+    from py_clob_client_v2.clob_types import (
+        ApiCreds,
+        MarketOrderArgsV2,
+        OrderArgsV2,
+        OrderPayload,
+        OrderType,
+    )
 except ImportError:  # pragma: no cover - optional runtime dependency
     ClobClient = None  # type: ignore
 
@@ -217,3 +223,15 @@ class PolymarketExecutor:
         except Exception as exc:
             LOGGER.error("live_order_failed", extra={"error": str(exc)}, exc_info=True)
             raise
+
+    def get_order(self, order_id: str) -> dict | None:
+        """Read the current matched size of a known order."""
+        if not self.creds_valid:
+            raise ValueError("Cannot query order: missing API Keys.")
+        return self.client.get_order(order_id)
+
+    def cancel_order(self, order_id: str) -> dict:
+        """Cancel only the remainder of one known order."""
+        if not self.creds_valid:
+            raise ValueError("Cannot cancel order: missing API Keys.")
+        return self.client.cancel_order(OrderPayload(orderID=order_id))

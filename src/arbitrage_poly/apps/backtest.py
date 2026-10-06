@@ -54,6 +54,7 @@ CSV_FIELDS = [
     "exclusion_reason",
     "pnl_side",
     "pnl_exclusion_reason",
+    "oracle_price",
     "entry_price",
     "stake_usd",
     "shares",
@@ -62,7 +63,7 @@ CSV_FIELDS = [
     "cumulative_pnl_usd",
 ]
 
-STAKE_USD = 1.0
+DEFAULT_STAKE_USD = 1.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -318,6 +319,7 @@ def _output_row(
     payout_usd: float | None,
     pnl_usd: float | None,
     cumulative_pnl_usd: float,
+    stake_usd: float | None,
 ) -> dict[str, object]:
     return {
         "market_id": market.market_id,
@@ -333,12 +335,17 @@ def _output_row(
         "volatility": fair_value.volatility if fair_value else "",
         "outcome_polymarket": market.outcome or "",
         "outcome_binance": outcome_binance or "",
-        "scored": fair_value is not None and market.outcome is not None,
+        "scored": (
+            exclusion_reason is None and fair_value is not None and market.outcome is not None
+        ),
         "exclusion_reason": exclusion_reason or "",
         "pnl_side": pnl_side or "",
         "pnl_exclusion_reason": pnl_exclusion_reason or "",
+        "oracle_price": (
+            max(fair_value.prob_up, fair_value.prob_down) if fair_value is not None else ""
+        ),
         "entry_price": entry_price if entry_price is not None else "",
-        "stake_usd": STAKE_USD if pnl_usd is not None else "",
+        "stake_usd": stake_usd if pnl_usd is not None else "",
         "shares": shares if shares is not None else "",
         "payout_usd": payout_usd if payout_usd is not None else "",
         "pnl_usd": pnl_usd if pnl_usd is not None else "",
@@ -358,6 +365,9 @@ def run_backtest(
     probability_floor: float = PROBABILITY_FLOOR,
     probability_ceiling: float = PROBABILITY_CEILING,
     volatility_model: str = HORIZON_EWMA,
+    stake_usd: float = DEFAULT_STAKE_USD,
+    shares_per_bet: float | None = None,
+    max_entry_probability: float = 1.0,
 ) -> dict[str, object]:
     """Run a single-pass aggTrades backtest and write per-market and summary outputs.
 
@@ -369,6 +379,16 @@ def run_backtest(
         raise ValueError("prediction offset must be positive and shorter than five minutes")
     if not 0.0 <= probability_floor < probability_ceiling <= 1.0:
         raise ValueError("probability bounds must satisfy 0 <= floor < ceiling <= 1")
+    if not math.isfinite(stake_usd) or stake_usd <= 0:
+        raise ValueError("stake_usd must be a finite positive number")
+    if shares_per_bet is not None and (
+        not math.isfinite(shares_per_bet) or shares_per_bet <= 0
+    ):
+        raise ValueError("shares_per_bet must be a finite positive number")
+    if shares_per_bet is not None and stake_usd != DEFAULT_STAKE_USD:
+        raise ValueError("stake_usd and shares_per_bet cannot both specify a bet size")
+    if not math.isfinite(max_entry_probability) or not 0.5 < max_entry_probability <= 1:
+        raise ValueError("max_entry_probability must be finite and in (0.5, 1]")
     continuous = volatility_model == HORIZON_EWMA
     if (
         start_filter_ns is not None
@@ -402,6 +422,7 @@ def run_backtest(
     pnl_losses = 0
     pnl_orders = 0
     pnl_exclusions: Counter[str] = Counter()
+    total_staked_usd = 0.0
     total_payout_usd = 0.0
     total_pnl_usd = 0.0
     max_drawdown_usd = 0.0
@@ -483,6 +504,7 @@ def run_backtest(
             payout_usd: float | None = None
             pnl_usd: float | None = None
             pnl_exclusion_reason: str | None = None
+            bet_stake_usd: float | None = None
             if reason is None and fair_value is not None and market.outcome is not None:
                 target = int(market.outcome == "UP")
                 probability = fair_value.prob_up
@@ -498,11 +520,22 @@ def run_backtest(
                 if _is_uncertain_price(entry_price):
                     pnl_exclusion_reason = "uncertain_price_band"
                     pnl_exclusions[pnl_exclusion_reason] += 1
+                elif entry_price > max_entry_probability:
+                    pnl_exclusion_reason = "above_max_entry_probability"
+                    pnl_exclusions[pnl_exclusion_reason] += 1
                 else:
-                    shares = STAKE_USD / entry_price
+                    shares = (
+                        shares_per_bet
+                        if shares_per_bet is not None
+                        else stake_usd / entry_price
+                    )
+                    bet_stake_usd = (
+                        shares * entry_price if shares_per_bet is not None else stake_usd
+                    )
                     payout_usd = shares if market.outcome == pnl_side else 0.0
-                    pnl_usd = payout_usd - STAKE_USD
+                    pnl_usd = payout_usd - bet_stake_usd
                     cumulative_pnl_usd += pnl_usd
+                    total_staked_usd += bet_stake_usd
                     total_payout_usd += payout_usd
                     total_pnl_usd += pnl_usd
                     pnl_orders += 1
@@ -527,6 +560,7 @@ def run_backtest(
                     payout_usd=payout_usd,
                     pnl_usd=pnl_usd,
                     cumulative_pnl_usd=cumulative_pnl_usd,
+                    stake_usd=bet_stake_usd,
                 )
             )
 
@@ -567,10 +601,12 @@ def run_backtest(
         "brier_score": brier_total / scored_windows if scored_windows else None,
         "log_loss": log_loss_total / scored_windows if scored_windows else None,
         "pnl_enabled": True,
-        "pnl_stake_per_market_usd": STAKE_USD,
+        "pnl_stake_per_market_usd": stake_usd if shares_per_bet is None else None,
+        "pnl_shares_per_market": shares_per_bet,
         "pnl_entry_price_source": "oracle fair value for the selected side",
         "pnl_uncertain_price_band_low": UNCERTAIN_PRICE_BAND_LOW,
         "pnl_uncertain_price_band_high": UNCERTAIN_PRICE_BAND_HIGH,
+        "pnl_max_entry_probability": max_entry_probability,
         "pnl_fee_rate": 0.0,
         "pnl_interpretation": (
             "theoretical only; entry price is the Oracle fair value, with no "
@@ -580,10 +616,10 @@ def run_backtest(
         "pnl_excluded_by_reason": dict(sorted(pnl_exclusions.items())),
         "pnl_wins": pnl_wins,
         "pnl_losses": pnl_losses,
-        "total_staked_usd": STAKE_USD * pnl_orders,
+        "total_staked_usd": total_staked_usd,
         "total_payout_usd": total_payout_usd,
         "total_pnl_usd": total_pnl_usd,
-        "roi": total_pnl_usd / (STAKE_USD * pnl_orders) if pnl_orders else None,
+        "roi": total_pnl_usd / total_staked_usd if total_staked_usd else None,
         "max_drawdown_usd": max_drawdown_usd,
         "binance_polymarket_outcome_mismatches": outcome_mismatches,
         "excluded_windows_by_reason": dict(sorted(exclusions.items())),
@@ -619,6 +655,10 @@ def _parser() -> argparse.ArgumentParser:
         help="Only score markets from the last N days of the markets file (excludes --start)",
     )
     parser.add_argument("--prediction-offset-s", type=float, default=120.0)
+    sizing = parser.add_mutually_exclusive_group()
+    sizing.add_argument("--stake-usd", type=float, default=DEFAULT_STAKE_USD)
+    sizing.add_argument("--shares-per-bet", type=float)
+    parser.add_argument("--max-entry-probability", type=float, default=1.0)
     parser.add_argument("--probability-floor", type=float, default=PROBABILITY_FLOOR)
     parser.add_argument("--probability-ceiling", type=float, default=PROBABILITY_CEILING)
     parser.add_argument("--volatility-model", choices=VOLATILITY_MODELS, default=HORIZON_EWMA)
@@ -646,6 +686,9 @@ def main(argv: list[str] | None = None) -> int:
             probability_floor=args.probability_floor,
             probability_ceiling=args.probability_ceiling,
             volatility_model=args.volatility_model,
+            stake_usd=args.stake_usd,
+            shares_per_bet=args.shares_per_bet,
+            max_entry_probability=args.max_entry_probability,
         )
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
@@ -659,8 +702,14 @@ def main(argv: list[str] | None = None) -> int:
         f"resolved markets; accuracy={report['accuracy']}, "
         f"Brier={report['brier_score']}, log_loss={report['log_loss']}"
     )
+    bet_size = (
+        f"{args.shares_per_bet:g} shares/bet"
+        if args.shares_per_bet is not None
+        else f"${args.stake_usd:g}/bet"
+    )
     print(
-        f"Theoretical PnL ($1/market at Oracle fair value): {report['total_pnl_usd']:+.2f} USD "
+        f"Theoretical PnL ({bet_size} at Oracle fair value): "
+        f"{report['total_pnl_usd']:+.2f} USD "
         f"over {report['pnl_markets']} bets, ROI={report['roi']}"
     )
     return 0

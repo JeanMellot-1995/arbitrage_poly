@@ -481,6 +481,7 @@ def analyze_calibration(
     *,
     bootstrap_replicates: int = DEFAULT_BOOTSTRAP_REPLICATES,
     bootstrap_seed: int = DEFAULT_BOOTSTRAP_SEED,
+    bets_only: bool = False,
 ) -> dict[str, object]:
     """Analyze a detailed backtest CSV and write calibration tables and report."""
 
@@ -492,6 +493,19 @@ def analyze_calibration(
     report_path = Path(report_path)
     predictions, coverage = _load_predictions(input_path)
     pnl_available = bool(coverage["pnl_data_available"])
+    if bets_only:
+        if not pnl_available:
+            raise ValueError("--bets-only requires P&L columns in the backtest CSV")
+        excluded = Counter(
+            prediction.pnl_exclusion_reason or "missing_pnl"
+            for prediction in predictions
+            if prediction.pnl is None
+        )
+        predictions = [prediction for prediction in predictions if prediction.pnl is not None]
+        if not predictions:
+            raise ValueError("--bets-only found no executed theoretical bets")
+        coverage["selected_bets"] = len(predictions)
+        coverage["unselected_scored_rows_by_reason"] = dict(sorted(excluded.items()))
 
     probability_rows = _bucket_rows(
         predictions, PROBABILITY_BUCKETS, confidence=False, pnl_available=pnl_available
@@ -540,6 +554,7 @@ def analyze_calibration(
         "daily_output_file": str(daily_output_path),
         "label_source": "outcome_polymarket",
         "probability_source": "prob_up from the Oracle backtest",
+        "analysis_scope": "bets_only" if bets_only else "all_scored_windows",
         "coverage": coverage,
         "overall": overall,
         "baseline_constant_0_5": baseline_half,
@@ -605,6 +620,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--report", type=Path, default=Path("data/backtesting/calibration.json"))
     parser.add_argument("--bootstrap-replicates", type=int, default=DEFAULT_BOOTSTRAP_REPLICATES)
     parser.add_argument("--bootstrap-seed", type=int, default=DEFAULT_BOOTSTRAP_SEED)
+    parser.add_argument("--bets-only", action="store_true", help="Analyze only rows with a bet")
     return parser
 
 
@@ -619,6 +635,7 @@ def main(argv: list[str] | None = None) -> int:
             args.report,
             bootstrap_replicates=args.bootstrap_replicates,
             bootstrap_seed=args.bootstrap_seed,
+            bets_only=args.bets_only,
         )
     except (OSError, ValueError) as exc:
         parser.error(str(exc))

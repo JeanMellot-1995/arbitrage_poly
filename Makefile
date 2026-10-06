@@ -24,6 +24,7 @@ MAKE_TOOLS := $(HOST_PYTHON) scripts/make_tools.py
 # Live decision recorder (Binance only, no Polymarket access needed).
 LIVE_OUTPUT ?= $(OUT_DIR)/live-decisions.csv
 LIVE_OFFSET_S ?= 120
+LIMIT_WAIT_S ?= 40
 
 # Live Oracle trader (Binance -> Oracle at T-LIVE_OFFSET_S -> Polymarket order).
 TRADE_OUTPUT ?= $(OUT_DIR)/oracle-trades.csv
@@ -40,6 +41,11 @@ BINANCE_AGGTRADES ?= $(DATA_DIR)/BTCUSDT-aggTrades-concat.csv
 BACKTEST_OUTPUT ?= $(OUT_DIR)/backtest.csv
 BACKTEST_REPORT ?= $(OUT_DIR)/backtest.json
 BACKTEST_OFFSET_S ?= 120
+BACKTEST_STAKE_USD ?= 1
+# Set BACKTEST_SHARES to buy a fixed number of shares instead of a fixed USD stake.
+BACKTEST_SHARES ?=
+BACKTEST_MAX_ENTRY_PROBABILITY ?= 1
+BACKTEST_SIZE_ARG = $(if $(strip $(BACKTEST_SHARES)),--shares-per-bet $(BACKTEST_SHARES),--stake-usd $(BACKTEST_STAKE_USD))
 CALIBRATION_BINS ?= $(OUT_DIR)/calibration-bins.csv
 CALIBRATION_DAILY ?= $(OUT_DIR)/calibration-daily.csv
 CALIBRATION_REPORT ?= $(OUT_DIR)/calibration.json
@@ -50,7 +56,7 @@ ORACLE_OFFSET_S ?= $(BACKTEST_OFFSET_S)
 ORACLE_PREFIX ?= $(OUT_DIR)/oracle-last-$(DAYS)d-t$(ORACLE_OFFSET_S)
 
 .PHONY: help venv install test lint format format-check check \
-	live live-decisions oracle-trade aggtrades backtest calibration oracle-results binance-windows clean
+	live live-decisions oracle-trade order-audit aggtrades backtest calibration oracle-results binance-windows clean
 
 help: ## List available targets
 	@$(MAKE_TOOLS) help $(firstword $(MAKEFILE_LIST))
@@ -87,6 +93,7 @@ LIVE_DECISIONS_ARGS = --output $(LIVE_OUTPUT) \
 
 ORACLE_TRADE_ARGS = --output $(TRADE_OUTPUT) \
 	--prediction-offset-s $(LIVE_OFFSET_S) \
+	--limit-wait-s $(LIMIT_WAIT_S) \
 	--stake-usd $(STAKE_USD) \
 	--creds-file $(CREDS_FILE) \
 	$(if $(filter 1,$(CONFIRM)),--yes,)
@@ -96,6 +103,8 @@ DATA_ARGS = --markets $(MARKETS) \
 
 BACKTEST_ARGS = $(DATA_ARGS) \
 	--prediction-offset-s $(BACKTEST_OFFSET_S) \
+	$(BACKTEST_SIZE_ARG) \
+	--max-entry-probability $(BACKTEST_MAX_ENTRY_PROBABILITY) \
 	--output $(BACKTEST_OUTPUT) \
 	--report $(BACKTEST_REPORT)
 
@@ -107,13 +116,16 @@ CALIBRATION_ARGS = --input $(BACKTEST_OUTPUT) \
 ORACLE_BACKTEST_ARGS = $(DATA_ARGS) \
 	--last-days $(DAYS) \
 	--prediction-offset-s $(ORACLE_OFFSET_S) \
+	$(BACKTEST_SIZE_ARG) \
+	--max-entry-probability $(BACKTEST_MAX_ENTRY_PROBABILITY) \
 	--output $(ORACLE_PREFIX).csv \
 	--report $(ORACLE_PREFIX).json
 
 ORACLE_CALIBRATION_ARGS = --input $(ORACLE_PREFIX).csv \
 	--bins-output $(ORACLE_PREFIX)-bins.csv \
 	--daily-output $(ORACLE_PREFIX)-daily.csv \
-	--report $(ORACLE_PREFIX)-calibration.json
+	--report $(ORACLE_PREFIX)-calibration.json \
+	$(if $(filter 1,$(CALIBRATION_BETS_ONLY)),--bets-only,)
 
 BINANCE_WINDOWS_ARGS = --days $(DAYS) \
 	--prediction-offset-s $(ORACLE_OFFSET_S) \
@@ -127,6 +139,9 @@ live-decisions: ## Record Oracle UP/DOWN decisions at T-LIVE_OFFSET_S (default T
 
 oracle-trade: ## Oracle at T-LIVE_OFFSET_S -> LIMIT BUY at fair value if share > fair value, else MARKET BUY (dry run; CONFIRM=1 for real orders)
 	$(BIN)arbitrage-poly-oracle-trade$(EXE) $(ORACLE_TRADE_ARGS)
+
+order-audit: ## Audit CLOB orders against Oracle and resolved Polymarket BTC 5m outcomes (read-only)
+	$(PYTHON) -m arbitrage_poly.apps.order_audit --creds-file $(CREDS_FILE) --prediction-offset-s $(LIVE_OFFSET_S) --trade-log $(TRADE_OUTPUT) --output $(OUT_DIR)/order-audit.csv --report $(OUT_DIR)/order-audit.json
 
 aggtrades: $(BINANCE_AGGTRADES) ## Download Binance aggTrades covering the MARKETS period (skipped if present)
 

@@ -141,3 +141,57 @@ def test_calibration_analysis_accepts_legacy_csv_without_pnl_columns(tmp_path) -
     assert report["coverage"]["pnl_data_available"] is False
     assert report["pnl_synthetic"]["available"] is False
     assert report["pnl_synthetic"]["total_pnl_usd"] is None
+
+
+def test_bets_only_calibrates_only_bet_rows_and_reports_exclusions(tmp_path) -> None:
+    source = tmp_path / "backtest.csv"
+    _write_backtest(
+        source,
+        [
+            _row("low", 1, 0.5, "UP", pnl_reason="uncertain_price_band"),
+            _row("high", 1, 0.95, "UP", pnl_reason="above_max_entry_probability"),
+            _row("bet-one", 1, 0.8, "UP", pnl="0.2"),
+            _row("bet-two", 2, 0.7, "DOWN", pnl="-1"),
+        ],
+    )
+
+    report = analyze_calibration(
+        source,
+        tmp_path / "bins.csv",
+        tmp_path / "daily.csv",
+        tmp_path / "report.json",
+        bootstrap_replicates=0,
+        bets_only=True,
+    )
+
+    assert report["analysis_scope"] == "bets_only"
+    assert report["coverage"]["input_rows"] == 4
+    assert report["coverage"]["scored_rows"] == 4
+    assert report["coverage"]["selected_bets"] == 2
+    assert report["coverage"]["unselected_scored_rows_by_reason"] == {
+        "above_max_entry_probability": 1,
+        "uncertain_price_band": 1,
+    }
+    assert report["overall"]["n"] == 2
+    assert report["overall"]["accuracy"] == pytest.approx(0.5)
+    with (tmp_path / "daily.csv").open(newline="", encoding="utf-8") as input_file:
+        assert [int(row["n"]) for row in csv.DictReader(input_file)] == [1, 1]
+
+
+def test_bets_only_requires_pnl_columns(tmp_path) -> None:
+    source = tmp_path / "legacy.csv"
+    fields = tuple(
+        field for field in FIELDS if field not in {"pnl_exclusion_reason", "pnl_usd", "stake_usd"}
+    )
+    row = _row("legacy", 1, 0.8, "UP")
+    for field in {"pnl_exclusion_reason", "pnl_usd", "stake_usd"}:
+        row.pop(field)
+    _write_backtest(source, [row], fields=fields)
+    with pytest.raises(ValueError, match="requires P&L"):
+        analyze_calibration(
+            source,
+            tmp_path / "bins.csv",
+            tmp_path / "daily.csv",
+            tmp_path / "report.json",
+            bets_only=True,
+        )

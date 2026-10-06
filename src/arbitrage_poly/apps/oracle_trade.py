@@ -6,9 +6,10 @@ before the window closes -- the same convention as ``live_decisions`` and the
 backtest. The favoured side (UP if ``prob_up >= 0.5``, else DOWN) is then
 bought on Polymarket:
 
-- if the Oracle fair value of that side is **below** the best ask (the share
-  is too expensive), a passive GTC limit BUY is posted at the fair value
-  (floored to the 0.01 tick);
+- if the Oracle fair value of that side is **below** the best ask, a passive
+  GTC limit BUY is posted at the fair value (floored to the 0.01 tick).
+  After 40 seconds its remainder is canceled and, if safely reconciled,
+  replaced by a marketable GTC limit BUY for the unfilled shares;
 - otherwise (fair value >= best ask), a market order is executed: a GTC limit
   BUY that crosses the spread (best ask + one tick), the same "market-like"
   execution as ``arbitrage_poly.apps.market_order``.
@@ -20,12 +21,13 @@ orders with the credentials of ``--creds-file``.
 from __future__ import annotations
 
 import argparse
+import ast
 import asyncio
 import csv
 import logging
 import math
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -52,6 +54,7 @@ MAX_PRICE = 0.99
 MIN_ORDER_SHARES = 5.0
 # Cross one tick above the best ask so the "market" order fills immediately.
 CROSSING_BUFFER = 0.01
+LIMIT_WAIT_S = 40.0
 
 LIMIT = "LIMIT"
 MARKET = "MARKET"
@@ -114,6 +117,112 @@ AskFetcher = Callable[[str], float | None]
 MarketFinder = Callable[[int], tuple[str, str] | None]
 
 
+def _matched_size(order: dict[str, Any], order_id: str, expected_shares: float) -> float:
+    if not isinstance(order, dict) or order.get("id") != order_id:
+        raise ValueError("order state unavailable or wrong order ID")
+    matched = float(order["size_matched"])
+    original = float(order["original_size"])
+    if not math.isfinite(matched) or not math.isfinite(original):
+        raise ValueError("invalid order sizes")
+    if abs(original - expected_shares) > 0.01 or matched < 0 or matched > original + 0.01:
+        raise ValueError("inconsistent order sizes")
+    return min(matched, expected_shares)
+
+
+def replace_unfilled_limit(
+    row: dict[str, object],
+    *,
+    get_order: Callable[[str], dict[str, Any] | None],
+    cancel_order: Callable[[str], dict[str, Any]],
+    fetch_best_ask: AskFetcher,
+    send_order: OrderSender,
+) -> dict[str, object]:
+    """Cancel a passive order and buy only its confirmed unfilled remainder."""
+    response = row.get("detail")
+    if not isinstance(response, str):
+        raise ValueError("missing limit order response")
+    parsed = ast.literal_eval(response)
+    if not isinstance(parsed, dict) or parsed.get("success") is not True:
+        raise ValueError("limit order was not confirmed")
+    order_id = parsed.get("orderID")
+    if not isinstance(order_id, str) or not order_id:
+        raise ValueError("limit order has no ID")
+    original_shares = float(row["shares"])
+    cancellation = cancel_order(order_id)
+    if not isinstance(cancellation, dict):
+        raise ValueError("unexpected limit cancellation response")
+    after = get_order(order_id)
+    if after is None:
+        raise ValueError("cannot reconcile final fill after cancellation")
+    matched_after = _matched_size(after, order_id, original_shares)
+    if order_id not in cancellation.get("canceled", []):
+        if matched_after >= original_shares - 1e-6:
+            return {**row, "status": "limit_filled", "detail": order_id}
+        raise ValueError(f"limit cancellation not confirmed: {cancellation}")
+    if str(after.get("status", "")).upper() in {"LIVE", "UNMATCHED"}:
+        raise ValueError("canceled order still appears live")
+    remaining = round(max(0.0, original_shares - matched_after), 2)
+    if remaining < MIN_ORDER_SHARES:
+        return {**row, "status": "limit_no_replace", "detail": f"remaining_shares={remaining}"}
+    window_end = row.get("window_end_utc")
+    if isinstance(window_end, str) and window_end:
+        if time.time_ns() >= _parse_utc_ns(window_end):
+            return {**row, "status": "limit_no_replace", "detail": "window_closed"}
+
+    token_id = str(row["token_id"])
+    ask = fetch_best_ask(token_id)
+    if ask is None or not math.isfinite(ask) or ask > MAX_PRICE or ask < MIN_PRICE:
+        return {**row, "status": "limit_no_replace", "detail": f"unavailable_ask={ask}"}
+    if isinstance(window_end, str) and window_end and time.time_ns() >= _parse_utc_ns(window_end):
+        return {**row, "status": "limit_no_replace", "detail": "window_closed"}
+    price = round(min(ask + CROSSING_BUFFER, MAX_PRICE), 2)
+    response = send_order(
+        token_id=token_id,
+        price=price,
+        quantity=remaining,
+        side="BUY",
+        order_type="GTC",
+    )
+    if (
+        not isinstance(response, dict)
+        or response.get("success") is not True
+        or not isinstance(response.get("orderID"), str)
+        or not response["orderID"]
+    ):
+        raise ValueError(f"replacement not accepted: {response}")
+    return {
+        **row,
+        "best_ask": ask,
+        "order_kind": MARKET,
+        "order_price": price,
+        "shares": remaining,
+        "stake_usd": round(price * remaining, 4),
+        "status": "sent",
+        "detail": str(response),
+    }
+
+
+async def wait_and_replace_limit(
+    row: dict[str, object],
+    *,
+    wait_s: float,
+    get_order: Callable[[str], dict[str, Any] | None],
+    cancel_order: Callable[[str], dict[str, Any]],
+    fetch_best_ask: AskFetcher,
+    send_order: OrderSender,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> dict[str, object]:
+    await sleep(wait_s)
+    return await asyncio.to_thread(
+        replace_unfilled_limit,
+        row,
+        get_order=get_order,
+        cancel_order=cancel_order,
+        fetch_best_ask=fetch_best_ask,
+        send_order=send_order,
+    )
+
+
 def execute_decision(
     decision: dict[str, object],
     *,
@@ -167,6 +276,14 @@ def execute_decision(
     except Exception as exc:  # noqa: BLE001 - one failed order must not stop the loop
         LOGGER.error("oracle_order_failed %s error=%s", row, exc, exc_info=True)
         return {**row, "status": "error", "detail": str(exc)}
+    if (
+        not isinstance(response, dict)
+        or response.get("success") is not True
+        or not isinstance(response.get("orderID"), str)
+        or not response["orderID"]
+    ):
+        LOGGER.error("oracle_order_not_accepted %s response=%s", row, response)
+        return {**row, "status": "error", "detail": str(response)}
     return {**row, "status": "sent", "detail": str(response)}
 
 
@@ -200,6 +317,12 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--prediction-offset-s", type=float, default=120.0)
     parser.add_argument("--stake-usd", type=float, default=5.0, help="USDC per order")
     parser.add_argument(
+        "--limit-wait-s",
+        type=float,
+        default=LIMIT_WAIT_S,
+        help="Seconds before canceling an unfilled LIMIT and buying its remainder",
+    )
+    parser.add_argument(
         "--max-late-s",
         type=float,
         default=5.0,
@@ -222,13 +345,17 @@ async def _run(args: argparse.Namespace) -> None:
         raise ValueError("prediction offset must be positive and shorter than five minutes")
     if args.stake_usd <= 0:
         raise ValueError("stake must be positive")
+    if args.limit_wait_s <= 0:
+        raise ValueError("limit wait must be positive")
 
     send_order: OrderSender | None = None
+    executor = None
     if args.yes:
         from arbitrage_poly.polymarket.execution import PolymarketExecutor
 
         LOGGER.warning("oracle_trade_live_orders_enabled creds_file=%s", args.creds_file)
-        send_order = PolymarketExecutor(api_file_path=args.creds_file).place_order
+        executor = PolymarketExecutor(api_file_path=args.creds_file)
+        send_order = executor.place_order
     else:
         LOGGER.info("oracle_trade_dry_run (pass --yes to send real orders)")
 
@@ -261,6 +388,25 @@ async def _run(args: argparse.Namespace) -> None:
             writer.writerow(row)
             output_file.flush()
             LOGGER.info("oracle_trade %s", row)
+            if executor is None or row["status"] != "sent" or row.get("order_kind") != LIMIT:
+                return
+            try:
+                follow_up = await wait_and_replace_limit(
+                    row,
+                    wait_s=args.limit_wait_s,
+                    get_order=executor.get_order,
+                    cancel_order=executor.cancel_order,
+                    fetch_best_ask=fetch_best_ask,
+                    send_order=executor.place_order,
+                )
+            except Exception as exc:  # noqa: BLE001 - one failed follow-up must not stop live loop
+                LOGGER.error(
+                    "oracle_limit_replacement_failed order=%s error=%s", row, exc, exc_info=True
+                )
+                follow_up = {**row, "status": "replacement_error", "detail": str(exc)}
+            writer.writerow(follow_up)
+            output_file.flush()
+            LOGGER.info("oracle_limit_follow_up %s", follow_up)
 
         def on_decision(decision: dict[str, object]) -> None:
             LOGGER.info("live_decision %s", decision)
