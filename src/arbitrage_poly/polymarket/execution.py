@@ -7,10 +7,12 @@ write operations (order placement) and must be used with care.
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import math
 import os
+import re
 from pathlib import Path
 from typing import Any, Literal
 
@@ -18,12 +20,14 @@ try:
     from py_clob_client_v2.client import ClobClient
     from py_clob_client_v2.clob_types import (
         ApiCreds,
+        BuilderConfig,
         MarketOrderArgsV2,
         OrderArgsV2,
         OrderPayload,
         OrderType,
     )
 except ImportError:  # pragma: no cover - optional runtime dependency
+    BuilderConfig = None  # type: ignore
     ClobClient = None  # type: ignore
 
 LOGGER = logging.getLogger(__name__)
@@ -73,6 +77,38 @@ def load_api_credentials(filepath: Path) -> dict[str, str]:
         val = lines[i + 1].strip()
         creds[key] = val
     return creds
+
+
+_BUILDER_CODE_RE = re.compile(r"^0x[0-9a-fA-F]{64}$")
+_ZERO_BYTES32 = "0x" + ("0" * 64)
+
+
+def _optional_builder_kwargs(client_cls: Any = ClobClient) -> dict[str, Any]:
+    """Return optional builder_config kwargs when POLYMARKET_BUILDER_CODE is set."""
+    raw = _read_env_value("POLYMARKET_BUILDER_CODE")
+    if not raw:
+        return {}
+    if not _BUILDER_CODE_RE.match(raw) or raw.lower() == _ZERO_BYTES32:
+        LOGGER.warning(
+            "polymarket_executor_invalid_builder_code",
+            extra={"detail": "Expected non-zero 64-hex bytes32 (0x + 64 hex chars)."},
+        )
+        return {}
+    if BuilderConfig is None or client_cls is None:
+        return {}
+    try:
+        params = inspect.signature(client_cls).parameters
+    except (TypeError, ValueError):
+        return {}
+    if "builder_config" not in params and not any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    ):
+        LOGGER.warning(
+            "polymarket_executor_builder_unsupported",
+            extra={"detail": "ClobClient does not accept builder_config."},
+        )
+        return {}
+    return {"builder_config": BuilderConfig(builder_code=raw.lower())}
 
 
 class PolymarketExecutor:
@@ -146,6 +182,8 @@ class PolymarketExecutor:
                 extra={"detail": "Private Key and Address are required."},
             )
 
+        has_l2_creds = bool(api_key and api_secret and passphrase)
+        builder_kwargs = _optional_builder_kwargs(ClobClient) if has_l2_creds else {}
         self.client = ClobClient(
             host,
             chain_id=chain_id,
@@ -157,8 +195,9 @@ class PolymarketExecutor:
                 api_secret=api_secret,
                 api_passphrase=passphrase,
             )
-            if (api_key and api_secret and passphrase)
+            if has_l2_creds
             else None,
+            **builder_kwargs,
         )
 
         self.creds_valid = self.client.creds is not None
